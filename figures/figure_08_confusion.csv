@@ -1,0 +1,9 @@
+scheme,true_class,predicted_class,mean_rate
+within_subject,Standard,Standard,0.9329500763506078
+within_subject,Standard,Target,0.06704992364939191
+within_subject,Target,Standard,0.09641698942966818
+within_subject,Target,Target,0.9035830105703317
+cross_subject,Standard,Standard,0.9402688034876482
+cross_subject,Standard,Target,0.05973119651235156
+cross_subject,Target,Standard,0.14547353593533904
+cross_subject,Target,Target,0.8545264640646609

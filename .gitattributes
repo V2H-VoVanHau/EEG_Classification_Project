@@ -1,2 +1,5 @@
+# Chuẩn hóa ký tự xuống dòng (LF trong repo) để tránh diff ảo giữa Windows và Linux
+* text=auto
+
 # folds_hash băm từng byte của file này: Git không được đổi xuống dòng theo từng máy
 splits/folds.json -text

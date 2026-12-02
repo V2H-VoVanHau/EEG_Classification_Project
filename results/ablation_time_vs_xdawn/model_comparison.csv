@@ -1,0 +1,5 @@
+scheme,metric,model_a,model_b,n_subjects,mean_a,mean_b,mean_difference_a_minus_b,bootstrap_ci95_low,bootstrap_ci95_high,wilcoxon_statistic,wilcoxon_p_raw,permutation_p_raw,permutation_method,n_bootstrap,random_seed
+cross_subject,balanced_accuracy,LDA-shrink__time,LDA-shrink__xdawn,42,0.8149684788415412,0.5000038858234047,0.3149645930181367,0.2824485447430248,0.34551010101801466,0.0,4.547473508864641e-13,9.999000099990002e-05,monte_carlo_sign_flip,10000,42
+cross_subject,roc_auc,LDA-shrink__time,LDA-shrink__xdawn,42,0.9420838622882337,0.5699877427346832,0.3720961195535503,0.3452774732118015,0.39810006957893607,0.0,4.547473508864641e-13,9.999000099990002e-05,monte_carlo_sign_flip,10000,42
+within_subject,balanced_accuracy,LDA-shrink__time,LDA-shrink__xdawn,42,0.8727133781147755,0.5389959462474471,0.33371743186732855,0.3126834242998091,0.3533106429889085,0.0,4.547473508864641e-13,9.999000099990002e-05,monte_carlo_sign_flip,10000,42
+within_subject,roc_auc,LDA-shrink__time,LDA-shrink__xdawn,42,0.955038933090159,0.5750136748584869,0.3800252582316721,0.36316954614782315,0.3960219243011207,0.0,4.547473508864641e-13,9.999000099990002e-05,monte_carlo_sign_flip,10000,42

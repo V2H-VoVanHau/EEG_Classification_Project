@@ -13,11 +13,11 @@ hay đang 'ăn gian' nhờ các biến gây nhiễu ngoài sự chú ý:
 
 Xuất ra:
 - `results/predictions_tv5_confounds.csv` (đúng hợp đồng cột của `evaluate.py` trên tập test `splits/folds.json`).
-- `results/confounds_summary_metrics.csv` (bảng tổng hợp AUC & Balanced Accuracy của cả 3 thí nghiệm).
+- `results/confounds_summary_<data_version>.csv` (bảng tổng hợp AUC & Balanced Accuracy của cả 3 thí nghiệm).
 - `figures/fig_confounds_analysis.png` & `.pdf` (biểu đồ so sánh trực quan 3 thí nghiệm Confound).
 
 Dùng:
-    python scripts/06_confounds.py --data-version v0
+    python scripts/06_confounds.py --data-version v1
 """
 
 import argparse
@@ -394,7 +394,7 @@ def plot_confounds_summary(summary_df: pd.DataFrame):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--data-version", default="v0", choices=["v0", "v1"], help="Phiên bản dữ liệu (v0 hoặc v1)")
+    parser.add_argument("--data-version", default="v1", choices=["v0", "v1"], help="Phiên bản dữ liệu (v0 hoặc v1)")
     parser.add_argument("--subjects", nargs="+", default=None, help="Danh sách đối tượng (mặc định: tự động theo data-version)")
     args = parser.parse_args()
 

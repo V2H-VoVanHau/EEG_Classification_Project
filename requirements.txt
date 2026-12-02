@@ -1,5 +1,5 @@
 # Cài: pip install -r requirements.txt && pip install -e .
-# Sau khi cả nhóm chạy được, TV1 chạy `pip freeze > requirements-lock.txt` và commit để chốt phiên bản.
+# Chốt phiên bản: trong môi trường đã chạy pipeline, chạy `pip freeze > requirements-lock.txt` rồi commit.
 numpy
 pandas
 scipy
@@ -8,12 +8,9 @@ matplotlib
 seaborn
 mne
 mne-bids
-osl-ephys
-python-picard
 torch
 captum
-antropy
 PyWavelets
 pytest
 awscli
-# Tùy chọn (mở rộng HMM, cần môi trường riêng nếu xung đột TensorFlow): osl-dynamics
+# awscli: chỉ cần để tải dữ liệu (00_download.py)

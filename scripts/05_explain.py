@@ -9,7 +9,7 @@ Bao gồm:
 6. Che khuất không-thời gian (Spatiotemporal Occlusion) trên EEGNet để đo mức sụt giảm ΔAUC khi che các cửa sổ thời gian và cụm kênh -> `figures/fig_eegnet_occlusion.png`/`.pdf` & `results/occlusion_eegnet_<ver>.csv`.
 
 Dùng:
-    python scripts/05_explain.py --data-version v0
+    python scripts/05_explain.py --data-version v1
 """
 
 import argparse
@@ -1016,7 +1016,7 @@ def run_ig_and_sanity_check(epochs_list, loaded_subs, data_version="v0", baselin
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--data-version", default="v0", choices=["v0", "v1"], help="Phiên bản dữ liệu (v0 hoặc v1)")
+    parser.add_argument("--data-version", default="v1", choices=["v0", "v1"], help="Phiên bản dữ liệu (v0 hoặc v1)")
     parser.add_argument("--subjects", nargs="+", default=None, help="Danh sách đối tượng (mặc định: tự động theo data-version)")
     parser.add_argument("--baseline-mode", default="zero_uv", choices=["zero_uv", "train_mean"],
                         help="Baseline cho IG & Occlusion: zero_uv (0 µV) hoặc train_mean (0.0 sau chuẩn hóa)")

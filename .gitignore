@@ -23,3 +23,6 @@ __pycache__/
 CLAUDE.local.md
 
 results/evaluation/figures/
+
+# Đầu ra cục bộ (báo cáo, slide xuất từ trợ lý AI)
+Claude outputs/

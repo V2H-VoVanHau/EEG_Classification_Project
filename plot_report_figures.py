@@ -1,5 +1,5 @@
 """Create report Figures 7 and 8 from evaluated EEG Oddball results.
-Run: python plot_report_figures.py --metrics input/metrics_all_models.csv --predictions input/predictions_eegnet.csv --output-dir figures
+Run: python plot_report_figures.py --metrics results/evaluation*/metrics_by_subject.csv --predictions results/predictions_tv4.csv --output-dir figures
 """
 import argparse
 from pathlib import Path

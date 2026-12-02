@@ -277,6 +277,30 @@ def load_subject_epochs(subjects, data_version="v0"):
     return loaded_subs, loaded_subs
 
 
+def load_subject_interpolated_bads(sub: str, data_version: str = "v1") -> list[str]:
+    """Đọc danh sách kênh nội suy (`bads`) từ derivatives/<ver>/qc/sub-XX_qc.json nếu có."""
+    qc_path = Path(DERIVATIVES_DIR) / data_version / "qc" / f"sub-{sub}_qc.json"
+    if not qc_path.exists():
+        return []
+    try:
+        qc = json.loads(qc_path.read_text(encoding="utf-8"))
+        bads = qc.get("bads", [])
+        if isinstance(bads, dict):
+            return list(bads.keys())
+        return list(bads)
+    except Exception:
+        return []
+
+
+def mask_interpolated_channels(arr: np.ndarray, ch_names: list[str], bads: list[str]) -> np.ndarray:
+    """Gán NaN cho các kênh đã nội suy để loại khỏi trung bình không gian (np.nanmean)."""
+    out = arr.astype(np.float64, copy=True)
+    for b in bads:
+        if b in ch_names:
+            out[ch_names.index(b), :] = np.nan
+    return out
+
+
 def _prepare_valid_topomap_evoked(data: np.ndarray, info: mne.Info, tmin: float, comment: str = "") -> mne.EvokedArray:
     """Đóng gói mảng (n_channels, n_times) thành mne.EvokedArray, ưu tiên montage sẵn có của v1 (giữ O9/O10)."""
     evoked = mne.EvokedArray(data.copy(), info.copy(), tmin=tmin, comment=comment, verbose=False)
@@ -456,12 +480,16 @@ def run_haufe_activation_pattern(epochs_list, loaded_subs, data_version="v0"):
         # Lấy activation pattern (nhân hiệp phương sai dữ liệu và inverse_transform qua StandardScaler)
         pattern = get_coef(time_decod, "patterns_", inverse_transform=True)
         filt = get_coef(time_decod, "filters_", inverse_transform=False)
+        bads = load_subject_interpolated_bads(sub, data_version=data_version)
+        if bads:
+            pattern = mask_interpolated_channels(pattern, ref_info["ch_names"], bads)
+            filt = mask_interpolated_channels(filt, ref_info["ch_names"], bads)
         patterns_list.append(pattern)
         filters_list.append(filt)
         del epochs, binary_ep, X
 
-    mean_pattern = np.mean(patterns_list, axis=0)  # (n_channels, n_times)
-    mean_filter = np.mean(filters_list, axis=0)
+    mean_pattern = np.nan_to_num(np.nanmean(patterns_list, axis=0), nan=0.0)  # (n_channels, n_times)
+    mean_filter = np.nan_to_num(np.nanmean(filters_list, axis=0), nan=0.0)
 
     info = ref_info
     tmin = ref_tmin
@@ -737,21 +765,38 @@ def _extract_dl_grid(epochs: mne.Epochs, sfreq_dl: float = 128.0, tmin_dl: float
 def _run_on_tv4_bundles_if_available(
     loaded_subs: list[str],
     data_version: str,
-    baseline_mode: str = "zero_uv",
+    baseline_mode: str = "train_mean",
     models_dir: Path | None = None,
+    skip_occlusion: bool = False,
 ):
-    """Nếu có gói bàn giao TV4 trong derivatives/models/, chạy IG & Occlusion chuẩn trên tập test từng fold."""
+    """Nếu có gói bàn giao TV4 trong derivatives/models/, chạy IG (& tùy chọn Occlusion) trên tập test từng fold."""
     if models_dir is None:
         models_dir = Path(DERIVATIVES_DIR) / "models"
     if not models_dir.exists():
         return None
+
+    cache_dir = Path(DERIVATIVES_DIR) / "cache"
+    cache_path = cache_dir / f"ig_maps_{data_version}_{baseline_mode}.npz"
+    if skip_occlusion and cache_path.exists():
+        c = np.load(cache_path, allow_pickle=False)
+        ep0 = read_one_subject_epochs(loaded_subs[0], data_version=data_version)
+        _, _, _, _, info0 = _extract_dl_grid(ep0)
+        print(f"  -> Đã nạp nhanh bản đồ IG từ cache: {cache_path}")
+        return dict(
+            ig_trained=c["ig_trained"],
+            ig_random=c["ig_random"],
+            t_stat_map=c["t_stat_map"],
+            times=c["times"],
+            info=info0,
+            df_occ=None,
+            source=str(c["source"]),
+        )
 
     meta_files = sorted(models_dir.glob("*_meta.json"))
     if not meta_files:
         return None
 
     print(f"  -> Phát hiện {len(meta_files)} gói mô hình TV4 trong {models_dir}. Đang kiểm tra tập test không rò rỉ...")
-    # Nhóm theo stem đầu tiên khả dụng (hỗ trợ cả within & cross)
     ig_trained_maps, ig_random_maps = [], []
     occ_dfs = []
     first_meta = None
@@ -760,7 +805,7 @@ def _run_on_tv4_bundles_if_available(
     X_raw_all, y_raw_all = [], []
 
     sub_cache = {}
-    for meta_file in meta_files[:15]:  # giới hạn 15 bundle đại diện (5 fold x 3 seed) để chạy nhanh & đủ đại diện
+    for meta_file in meta_files[:15]:  # 15 bundle cross (5 fold x 3 seed, phủ 100% 42 người)
         stem = meta_file.name[: -len("_meta.json")]
         model, nrm, test, meta = load_tv4_bundle(stem, models_dir=models_dir)
         if test is None or nrm is None:
@@ -803,11 +848,12 @@ def _run_on_tv4_bundles_if_available(
         untrained = EEGNet(meta["n_ch"], meta["n_times"], n_classes=2, **meta.get("arch", {})).eval()
         ig_random_maps.append(compute_ig_map(untrained, X_te_tgt, baseline_1d=fill_1d))
 
-        df_occ = run_eegnet_occlusion(
-            model, X_te, y_te, times=ref_times, ch_names=meta["ch_names"],
-            data_version=data_version, save_outputs=False, fill_1d=fill_1d,
-        )
-        occ_dfs.append(df_occ)
+        if not skip_occlusion:
+            df_occ = run_eegnet_occlusion(
+                model, X_te, y_te, times=ref_times, ch_names=meta["ch_names"],
+                data_version=data_version, save_outputs=False, fill_1d=fill_1d,
+            )
+            occ_dfs.append(df_occ)
 
     if not ig_trained_maps:
         return None
@@ -817,8 +863,55 @@ def _run_on_tv4_bundles_if_available(
     t_stat_map, _ = ttest_ind(X_raw[y_raw == 1], X_raw[y_raw == 0], axis=0, equal_var=False)
     mean_ig_tr = np.mean(ig_trained_maps, axis=0)
     mean_ig_rd = np.mean(ig_random_maps, axis=0)
+    source_str = f"TV4 Handover Bundles ({len(ig_trained_maps)} cross folds/seeds, baseline={baseline_mode})"
 
-    df_occ_mean = pd.concat(occ_dfs).groupby("condition", sort=False).mean(numeric_only=True).reset_index()
+    # Lưu cache để lần sau vẽ lại Hình 10 chỉ mất ~2 giây
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    np.savez(
+        cache_path,
+        ig_trained=mean_ig_tr,
+        ig_random=mean_ig_rd,
+        t_stat_map=t_stat_map,
+        times=ref_times,
+        source=np.array(source_str),
+    )
+
+    df_occ_mean = (
+        pd.concat(occ_dfs).groupby("condition", sort=False).mean(numeric_only=True).reset_index()
+        if occ_dfs else None
+    )
+
+    if not skip_occlusion and df_occ_mean is not None:
+        within_metas = sorted(models_dir.glob("within_EEGNet_sub-*_seed42_fold0_meta.json"))
+        within_occ_dfs = []
+        for wm in within_metas:
+            wstem = wm.name[: -len("_meta.json")]
+            wmodel, wnrm, wtest, wmeta = load_tv4_bundle(wstem, models_dir=models_dir)
+            if wtest is None or wnrm is None:
+                continue
+            wsub = str(wtest["subject"][0])
+            if wsub not in sub_cache:
+                continue
+            X_s, y_s, tids_s, times_s, _ = sub_cache[wsub]
+            is_test = np.isin(tids_s, wtest["trial_id"])
+            if not is_test.any() or len(np.unique(y_s[is_test])) < 2:
+                continue
+            X_wte = ((X_s[is_test] - wnrm["mean"][None, :, None]) / wnrm["std"][None, :, None]).astype(np.float32)
+            y_wte = y_s[is_test]
+            wfill = compute_norm_zero_baseline(wnrm["mean"], wnrm["std"], baseline_mode=baseline_mode)
+            wdf = run_eegnet_occlusion(
+                wmodel, X_wte, y_wte, times=times_s, ch_names=wmeta["ch_names"],
+                data_version=data_version, save_outputs=False, fill_1d=wfill,
+            )
+            within_occ_dfs.append(wdf)
+
+        if within_occ_dfs:
+            df_within_occ = pd.concat(within_occ_dfs).groupby("condition", sort=False).mean(numeric_only=True).reset_index()
+            df_cmp = df_occ_mean.merge(df_within_occ, on="condition", suffixes=("_cross", "_within"))
+            cmp_path = Path(RESULTS_DIR) / f"occlusion_eegnet_within_vs_cross_{data_version}.csv"
+            df_cmp.to_csv(cmp_path, index=False)
+            print(f"  -> Đã lưu bảng so sánh Occlusion Within vs. Cross EEGNet ({len(within_occ_dfs)} người) tại: {cmp_path}")
+
     return dict(
         ig_trained=mean_ig_tr,
         ig_random=mean_ig_rd,
@@ -826,17 +919,25 @@ def _run_on_tv4_bundles_if_available(
         times=ref_times,
         info=ref_info,
         df_occ=df_occ_mean,
-        source=f"TV4 Handover Bundles ({len(ig_trained_maps)} folds/seeds, baseline={baseline_mode})",
+        source=source_str,
     )
 
 
-def run_ig_and_sanity_check(epochs_list, loaded_subs, data_version="v0", baseline_mode: str = "zero_uv"):
+def run_ig_and_sanity_check(
+    epochs_list,
+    loaded_subs,
+    data_version="v0",
+    baseline_mode: str = "train_mean",
+    skip_occlusion: bool = False,
+):
     """Chạy Integrated Gradients, đóng gói mne.EvokedArray Topomap, Sanity Check (Hình 10) & Occlusion."""
     print(f"\n[3/4] Đang chạy Integrated Gradients (Captum) & Sanity Check (baseline={baseline_mode})...")
     torch.manual_seed(SEED)
     np.random.seed(SEED)
 
-    tv4_res = _run_on_tv4_bundles_if_available(loaded_subs, data_version=data_version, baseline_mode=baseline_mode)
+    tv4_res = _run_on_tv4_bundles_if_available(
+        loaded_subs, data_version=data_version, baseline_mode=baseline_mode, skip_occlusion=skip_occlusion
+    )
     if tv4_res is not None:
         ig_trained = tv4_res["ig_trained"]
         ig_random = tv4_res["ig_random"]
@@ -907,13 +1008,15 @@ def run_ig_and_sanity_check(epochs_list, loaded_subs, data_version="v0", baselin
         # 3. Tính bản đồ t-statistic sinh lý học của sóng hiệu ERP trên cùng lưới 128 Hz, 0.0–0.8 s
         t_stat_map, _ = ttest_ind(X[y == 1], X[y == 0], axis=0, equal_var=False)
 
-    # Kiểm định tương quan hạng Spearman giữa |IG| và |t-stat ERP|
+    # Kiểm định tương quan hạng Spearman & tỷ lệ biên độ L2 (Sanity Check Adebayo et al., 2018)
     rho_random, p_random = spearmanr(np.abs(ig_random).ravel(), np.abs(t_stat_map).ravel())
     rho_trained, p_trained = spearmanr(np.abs(ig_trained).ravel(), np.abs(t_stat_map).ravel())
+    mag_ratio = float(np.linalg.norm(ig_trained) / max(np.linalg.norm(ig_random), 1e-12))
 
     print(f"  * Nguồn mô hình: {model_source}")
-    print(f"  * Sanity Check (Random Untrained EEGNet): Spearman r = {rho_random:.4f} (p = {p_random:.3e})")
-    print(f"  * Trained EEGNet Attribution vs. ERP t-map: Spearman r = {rho_trained:.4f} (p = {p_trained:.3e})")
+    print(f"  * Sanity Check (Adebayo 2018): ||IG_trained|| / ||IG_random|| = {mag_ratio:.1f}x")
+    print(f"  * Trained EEGNet |IG| vs. ERP |t-map|: Spearman r = {rho_trained:.4f} (p = {p_trained:.3e})")
+    print(f"  * Untrained Random |IG| vs. ERP |t-map|: Spearman r = {rho_random:.4f} (magnitude ~{np.max(np.abs(ig_random)):.1e})")
 
     # Đóng gói IG và ERP t-map vào mne.EvokedArray để chuẩn hóa không gian điện cực
     info = ref_info.copy()
@@ -932,48 +1035,55 @@ def run_ig_and_sanity_check(epochs_list, loaded_subs, data_version="v0", baselin
         roi_indices = list(range(min(10, n_channels)))
     roi_labels = [ch_names[i] for i in roi_indices]
 
-    # Vẽ Hình 10: Bảng 3 Heatmap (ERP |t| vs Trained |IG| vs Random |IG|) + Topomap P3b (350-450 ms) cùng vlim
+    # Vẽ Hình 10 bản gọn: 2 Heatmap (ERP |t| vs Trained |IG|) + cặp Topomap P3b (400–550 ms) cùng vlim
     figstyle.apply()
-    fig = plt.figure(figsize=(15.5, 5.2))
-    gs = fig.add_gridspec(1, 4, width_ratios=[1.15, 1.15, 1.15, 0.75], wspace=0.28)
-    axes = [fig.add_subplot(gs[0, i]) for i in range(3)]
-    gs_topo = gs[0, 3].subgridspec(2, 1, hspace=0.35)
+    fig = plt.figure(figsize=(12.2, 5.0))
+    gs = fig.add_gridspec(1, 3, width_ratios=[1.2, 1.2, 0.78], wspace=0.28)
+    axes = [fig.add_subplot(gs[0, i]) for i in range(2)]
+    gs_topo = gs[0, 2].subgridspec(2, 1, hspace=0.36)
     ax_topo_erp = fig.add_subplot(gs_topo[0, 0])
     ax_topo_ig = fig.add_subplot(gs_topo[1, 0])
 
+    def _norm_01(mat: np.ndarray) -> np.ndarray:
+        scale = float(np.percentile(mat, 98)) if np.max(mat) > 0 else 1.0
+        return np.clip(mat / max(scale, 1e-12), 0.0, 1.0)
+
+    erp_roi_norm = _norm_01(np.abs(t_stat_map[roi_indices]))
+    ig_roi_norm = _norm_01(np.abs(ig_trained[roi_indices]))
+
     panels = [
-        (np.abs(t_stat_map[roi_indices]), "ERP |t-statistic| (Target - Standard)\n[Physiological Ground Truth]", "YlOrRd"),
-        (np.abs(ig_trained[roi_indices]), f"Trained EEGNet |IG| Attribution\n[Spearman r = {rho_trained:.3f}]", "YlOrRd"),
-        (np.abs(ig_random[roi_indices]), f"Untrained Random EEGNet |IG|\n[Sanity Check: r = {rho_random:.3f}]", "YlOrRd"),
+        (erp_roi_norm, "ERP |t-statistic| (Target - Standard)", "YlOrRd"),
+        (ig_roi_norm, "Trained EEGNet |IG| Attribution", "YlOrRd"),
     ]
 
     for idx_ax, (ax, (mat, title, cmap)) in enumerate(zip(axes, panels)):
-        vmax = np.percentile(mat, 98) if np.max(mat) > 0 else 1.0
         im = ax.imshow(
             mat,
             aspect="auto",
             origin="upper",
             extent=[times[0], times[-1], len(roi_indices) - 0.5, -0.5],
             cmap=cmap,
-            vmin=0,
-            vmax=vmax,
+            vmin=0.0,
+            vmax=1.0,
         )
         ax.axvline(0, color="#222222", ls="-", lw=1.0)
         ax.axvline(0.3, color="#222222", ls="--", lw=0.9, alpha=0.8)
         ax.axvline(0.6, color="#222222", ls="--", lw=0.9, alpha=0.8)
-        ax.set_title(title, fontsize=10, fontweight="bold")
+        ax.set_title(title, fontsize=10.5, fontweight="bold")
         ax.set_xlabel(figstyle.LABELS["time"])
         ax.grid(False)
         ax.set_yticks(range(len(roi_labels)))
         if idx_ax == 0:
             ax.set_yticklabels(roi_labels)
-            ax.set_ylabel("Key Scalp Electrodes (Frontal → Parietal → Occipital)")
+            ax.set_ylabel("Key Scalp Electrodes")
         else:
             ax.set_yticklabels([])
-        fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+        cbar = fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+        cbar.set_ticks([0.0, 0.2, 0.4, 0.6, 0.8, 1.0])
+        cbar.set_label("Normalized Intensity", fontsize=8.5)
 
-    # Vẽ cặp Topomap P3b (trung bình 350–450 ms) từ mne.EvokedArray với cùng vlim=(-1, 1)
-    p3b_mask = (evoked_erp_t.times >= 0.35) & (evoked_erp_t.times <= 0.45)
+    # Vẽ cặp Topomap P3b (trung bình 400–550 ms khớp đỉnh ERP 490 ms & decoding 504 ms) với cùng vlim
+    p3b_mask = (evoked_erp_t.times >= 0.40) & (evoked_erp_t.times <= 0.55)
     erp_p3b_topo = np.abs(evoked_erp_t.data[:, p3b_mask]).mean(axis=1)
     ig_p3b_topo = np.abs(evoked_ig_tr.data[:, p3b_mask]).mean(axis=1)
     shared_vmax = float(max(np.max(erp_p3b_topo), np.max(ig_p3b_topo), 1e-6))
@@ -982,29 +1092,31 @@ def run_ig_and_sanity_check(epochs_list, loaded_subs, data_version="v0", baselin
         erp_p3b_topo, evoked_erp_t.info, axes=ax_topo_erp, show=False,
         vlim=(0, shared_vmax), cmap="YlOrRd", contours=4,
     )
-    ax_topo_erp.set_title("ERP |t| Topo\n(350–450 ms)", fontsize=9.5, fontweight="bold")
+    ax_topo_erp.set_title("ERP |t| Topo\n(400–550 ms)", fontsize=9.5, fontweight="bold")
 
     mne.viz.plot_topomap(
         ig_p3b_topo, evoked_ig_tr.info, axes=ax_topo_ig, show=False,
         vlim=(0, shared_vmax), cmap="YlOrRd", contours=4,
     )
-    ax_topo_ig.set_title("Trained |IG| Topo\n(350–450 ms)", fontsize=9.5, fontweight="bold")
+    ax_topo_ig.set_title("Trained |IG| Topo\n(400–550 ms)", fontsize=9.5, fontweight="bold")
 
     fig.suptitle(
-        "Figure 10: Integrated Gradients (IG) Spatiotemporal Saliency, Topomap & Random-Weight Sanity Check",
-        fontsize=12, fontweight="bold", y=1.03,
+        "Figure 10: Integrated Gradients (IG) vs. ERP |t-statistic|",
+        fontsize=11.5, fontweight="bold", y=1.02,
     )
     fig_path = figstyle.save(fig, "fig10_ig_sanity_check", folder=FIGURES_DIR, save_pdf=True, close=True)
 
-    # 4. Chạy Spatiotemporal Occlusion trên mạng EEGNet đã huấn luyện
-    if df_occ_precomputed is not None:
-        df_occ = df_occ_precomputed
-        save_occlusion_outputs(df_occ, data_version=data_version)
-    else:
-        df_occ = run_eegnet_occlusion(
-            trained_model, X_test_norm, y_test, times=times, ch_names=ch_names,
-            data_version=data_version, fill_1d=fill_1d,
-        )
+    # 4. Chạy Spatiotemporal Occlusion trên mạng EEGNet đã huấn luyện (trừ khi skip_occlusion=True)
+    df_occ = None
+    if not skip_occlusion:
+        if df_occ_precomputed is not None:
+            df_occ = df_occ_precomputed
+            save_occlusion_outputs(df_occ, data_version=data_version)
+        else:
+            df_occ = run_eegnet_occlusion(
+                trained_model, X_test_norm, y_test, times=times, ch_names=ch_names,
+                data_version=data_version, fill_1d=fill_1d,
+            )
 
     return {
         "rho_random": float(rho_random),
@@ -1014,13 +1126,154 @@ def run_ig_and_sanity_check(epochs_list, loaded_subs, data_version="v0", baselin
     }
 
 
+# ==============================================================================
+# 8. PHÂN TÍCH RESPONSE-LOCKED & TƯƠNG QUAN THỜI GIAN PHẢN HỒI (RT) TRÊN V1
+# ==============================================================================
+def run_rt_and_response_locked_analysis(loaded_subs: list[str], data_version: str = "v1"):
+    """Phân tích tương quan giữa xác suất dự đoán EEGNet (`y_score`) với thời gian bấm nút (`rt`)
+    và đối chiếu sóng Stimulus-locked vs. Response-locked tại kênh đỉnh `Pz` và vận động `C3`.
+    """
+    pred_tv4_path = Path(RESULTS_DIR) / "predictions_tv4.csv"
+    if not pred_tv4_path.exists():
+        print("\n[Bỏ qua RT analysis] Chưa tìm thấy results/predictions_tv4.csv.")
+        return None
+
+    print(f"\n[5/5] Đang chạy phân tích Response-Locked & tương quan RT trên {len(loaded_subs)} đối tượng ({data_version})...")
+    preds = pd.read_csv(pred_tv4_path, dtype={"subject": str})
+    preds = preds[(preds["data_version"] == data_version) & (preds["y_true"] == 1)]
+    if preds.empty:
+        print("  [Cảnh báo] Không có dòng target khớp data_version trong predictions_tv4.csv.")
+        return None
+
+    # Trung bình y_score qua các seed cho từng (scheme, subject, trial_id)
+    pred_mean = preds.groupby(["scheme", "subject", "trial_id"], as_index=False)["y_score"].mean()
+
+    rt_rows = []
+    stim_pz_all, stim_c3_all = [], []
+    resp_pz_all, resp_c3_all = [], []
+    resp_times = np.linspace(-0.35, 0.20, 138)  # 250 Hz, -350 ms đến +200 ms quanh thời điểm bấm nút
+    stim_times = None
+
+    for sub in loaded_subs:
+        ep = read_one_subject_epochs(sub, data_version=data_version)
+        if ep.metadata is None or "rt" not in ep.metadata.columns:
+            continue
+        tgt_ep = ep["target"]
+        md = tgt_ep.metadata.copy()
+        rt_vals = pd.to_numeric(md["rt"], errors="coerce").to_numpy()
+        valid_rt = np.isfinite(rt_vals) & (rt_vals >= 0.20) & (rt_vals <= 0.75)
+        if valid_rt.sum() < 10:
+            continue
+
+        ch_names = tgt_ep.ch_names
+        if "Pz" not in ch_names or "C3" not in ch_names:
+            continue
+        pz_idx, c3_idx = ch_names.index("Pz"), ch_names.index("C3")
+        times = tgt_ep.times
+        if stim_times is None:
+            stim_times = times.copy()
+
+        data_uV = tgt_ep.get_data(copy=True) * 1e6
+        stim_pz_all.append(data_uV[valid_rt, pz_idx, :].mean(axis=0))
+        stim_c3_all.append(data_uV[valid_rt, c3_idx, :].mean(axis=0))
+
+        # Nội suy từng trial về trục thời gian khóa theo nút bấm (t = 0 tại RT)
+        r_pz_sub, r_c3_sub = [], []
+        for tr_i in np.flatnonzero(valid_rt):
+            rt_i = float(rt_vals[tr_i])
+            shifted_t = times - rt_i
+            if shifted_t[0] <= resp_times[0] and shifted_t[-1] >= resp_times[-1]:
+                r_pz_sub.append(np.interp(resp_times, shifted_t, data_uV[tr_i, pz_idx, :]))
+                r_c3_sub.append(np.interp(resp_times, shifted_t, data_uV[tr_i, c3_idx, :]))
+        if r_pz_sub:
+            resp_pz_all.append(np.mean(r_pz_sub, axis=0))
+            resp_c3_all.append(np.mean(r_c3_sub, axis=0))
+
+        # Ghép với y_score của TV4
+        sub_md = pd.DataFrame({
+            "subject": sub,
+            "trial_id": md["trial_id"].to_numpy(dtype=int),
+            "rt": rt_vals,
+        }).dropna()
+        for scheme in ["within_subject", "cross_subject"]:
+            m = sub_md.merge(
+                pred_mean[(pred_mean["scheme"] == scheme) & (pred_mean["subject"] == sub)],
+                on=["subject", "trial_id"],
+                how="inner",
+            )
+            if len(m) >= 10:
+                rho, pval = spearmanr(m["rt"], m["y_score"])
+                rt_rows.append({
+                    "scheme": scheme,
+                    "subject": sub,
+                    "n_targets": len(m),
+                    "rt_mean_s": float(m["rt"].mean()),
+                    "rt_std_s": float(m["rt"].std()),
+                    "spearman_rt_vs_yscore": float(rho),
+                    "p_value": float(pval),
+                })
+
+    if not rt_rows:
+        return None
+
+    df_rt = pd.DataFrame(rt_rows)
+    os.makedirs(RESULTS_DIR, exist_ok=True)
+    rt_csv = Path(RESULTS_DIR) / f"rt_analysis_{data_version}.csv"
+    df_rt.to_csv(rt_csv, index=False)
+    for scheme, g in df_rt.groupby("scheme"):
+        print(
+            f"  * [{scheme}] Mean RT = {g['rt_mean_s'].mean()*1000:.0f} ms | "
+            f"Median Spearman(RT, EEGNet y_score) = {g['spearman_rt_vs_yscore'].median():+.4f} "
+            f"(Mean = {g['spearman_rt_vs_yscore'].mean():+.4f} ± {g['spearman_rt_vs_yscore'].std():.4f})"
+        )
+    print(f"  -> Đã lưu bảng phân tích RT tại: {rt_csv}")
+
+    # Vẽ biểu đồ đối chiếu Stimulus-Locked vs Response-Locked tại Pz và C3
+    if stim_pz_all and resp_pz_all:
+        figstyle.apply()
+        fig, axes = plt.subplots(1, 2, figsize=(12.2, 4.4), sharey=True)
+
+        spz_m, spz_s = np.mean(stim_pz_all, axis=0), np.std(stim_pz_all, axis=0) / np.sqrt(len(stim_pz_all))
+        sc3_m, sc3_s = np.mean(stim_c3_all, axis=0), np.std(stim_c3_all, axis=0) / np.sqrt(len(stim_c3_all))
+        axes[0].plot(stim_times, spz_m, color=figstyle.COLORS["target"], lw=2.2, label="Pz (Parietal P3b)")
+        axes[0].fill_between(stim_times, spz_m - spz_s, spz_m + spz_s, color=figstyle.COLORS["target"], alpha=0.18)
+        axes[0].plot(stim_times, sc3_m, color=figstyle.COLORS["distractor"], lw=2.0, ls="--", label="C3 (Left Motor Cortex)")
+        axes[0].fill_between(stim_times, sc3_m - sc3_s, sc3_m + sc3_s, color=figstyle.COLORS["distractor"], alpha=0.15)
+        axes[0].axvline(0.0, color="#222222", ls="-", lw=1.1, label="Stimulus Onset (0 s)")
+        axes[0].axvspan(0.3, 0.6, color=figstyle.COLORS["target"], alpha=0.08)
+        axes[0].set_title(f"Stimulus-Locked Target ERP (N = {len(stim_pz_all)})", fontweight="bold")
+        axes[0].set_xlabel("Time relative to Stimulus (s)")
+        axes[0].set_ylabel(f"Target {figstyle.LABELS['amplitude']}")
+        axes[0].legend(loc="upper left", fontsize=8.5)
+
+        rpz_m, rpz_s = np.mean(resp_pz_all, axis=0), np.std(resp_pz_all, axis=0) / np.sqrt(len(resp_pz_all))
+        rc3_m, rc3_s = np.mean(resp_c3_all, axis=0), np.std(resp_c3_all, axis=0) / np.sqrt(len(resp_c3_all))
+        axes[1].plot(resp_times, rpz_m, color=figstyle.COLORS["target"], lw=2.2, label="Pz (Parietal P3b)")
+        axes[1].fill_between(resp_times, rpz_m - rpz_s, rpz_m + rpz_s, color=figstyle.COLORS["target"], alpha=0.18)
+        axes[1].plot(resp_times, rc3_m, color=figstyle.COLORS["distractor"], lw=2.0, ls="--", label="C3 (Left Motor Cortex)")
+        axes[1].fill_between(resp_times, rc3_m - rc3_s, rc3_m + rc3_s, color=figstyle.COLORS["distractor"], alpha=0.15)
+        axes[1].axvline(0.0, color="#d62728", ls="-", lw=1.3, label="Button Press (RT = 0 s)")
+        axes[1].set_title(f"Response-Locked Target ERP (N = {len(resp_pz_all)})", fontweight="bold")
+        axes[1].set_xlabel("Time relative to Button Press (s)")
+        axes[1].legend(loc="upper left", fontsize=8.5)
+
+        fig.suptitle(
+            "Stimulus-Locked vs. Response-Locked Grand-Average Target Waveforms (Pz vs. C3)",
+            fontsize=11.5, fontweight="bold", y=1.02,
+        )
+        figstyle.save(fig, "fig_rt_response_locked", folder=FIGURES_DIR, save_pdf=True, close=True)
+
+    return df_rt
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-version", default="v1", choices=["v0", "v1"], help="Phiên bản dữ liệu (v0 hoặc v1)")
     parser.add_argument("--subjects", nargs="+", default=None, help="Danh sách đối tượng (mặc định: tự động theo data-version)")
-    parser.add_argument("--baseline-mode", default="zero_uv", choices=["zero_uv", "train_mean"],
-                        help="Baseline cho IG & Occlusion: zero_uv (0 µV) hoặc train_mean (0.0 sau chuẩn hóa)")
+    parser.add_argument("--baseline-mode", default="train_mean", choices=["zero_uv", "train_mean"],
+                        help="Baseline cho IG & Occlusion: train_mean (mặc định chuẩn Sanity Check) hoặc zero_uv (0 µV)")
     parser.add_argument("--skip-time-resolved", action="store_true", help="Bỏ qua bước 1 nếu đã chạy xong")
+    parser.add_argument("--only-fig10", action="store_true", help="Chỉ chạy nhanh phần IG & vẽ lại Hình 10 (dùng cache nếu có)")
     args = parser.parse_args()
 
     if args.subjects is None:
@@ -1042,20 +1295,32 @@ def main():
     print("=" * 70)
 
     # 1. Vẽ Hình 1 (Sơ đồ Pipeline dự án)
-    plot_pipeline_diagram()
+    if not args.only_fig10:
+        plot_pipeline_diagram()
 
     # 2. Đọc dữ liệu Epochs
     epochs_list, loaded_subs = load_subject_epochs(args.subjects, data_version=args.data_version)
 
     # 3. Chạy Giải mã theo thời gian (Tuần 1 & Hình 9)
-    if not args.skip_time_resolved:
+    if not args.skip_time_resolved and not args.only_fig10:
         run_time_resolved_decoding(epochs_list, loaded_subs, data_version=args.data_version)
 
     # 4. Tính Haufe Activation Pattern (Tuần 2)
-    run_haufe_activation_pattern(epochs_list, loaded_subs, data_version=args.data_version)
+    if not args.only_fig10:
+        run_haufe_activation_pattern(epochs_list, loaded_subs, data_version=args.data_version)
 
     # 5. Chạy Integrated Gradients, Sanity Check (Hình 10) & Spatiotemporal Occlusion (Tuần 2)
-    run_ig_and_sanity_check(epochs_list, loaded_subs, data_version=args.data_version, baseline_mode=args.baseline_mode)
+    run_ig_and_sanity_check(
+        epochs_list,
+        loaded_subs,
+        data_version=args.data_version,
+        baseline_mode=args.baseline_mode,
+        skip_occlusion=args.only_fig10,
+    )
+
+    # 6. Phân tích Response-Locked & tương quan RT trên dữ liệu v1
+    if args.data_version == "v1" and not args.only_fig10:
+        run_rt_and_response_locked_analysis(loaded_subs, data_version=args.data_version)
 
     print("\n" + "=" * 70)
     print("HOÀN TẤT scripts/05_explain.py!")
